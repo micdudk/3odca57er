@@ -6,6 +6,8 @@ Pozwala stworzyć własny plik RSS do subskrypcji w aplikacjach podcastowych
 
 import requests
 import json
+import time
+import xml.etree.ElementTree as ET
 from datetime import datetime
 import argparse
 import getpass
@@ -18,6 +20,10 @@ API_BASE = "https://static.radio357.pl/api/content/v1"
 GATEWAY_BASE = "https://gateway.r357.eu/api"
 AUTH_BASE = "https://auth.r357.eu/api"
 TOKEN_FILE = Path.home() / ".radio357_token"
+
+# Adresy audio starszych odcinków są brane z poprzedniego pliku RSS, a nie pytane od nowa.
+# Odcinki młodsze niż tyle dni (np. zmieniające dostęp z patronów na wszystkich) pytamy zawsze.
+FRESH_DAYS = 21
 
 def get_program_info(program_id):
     """Pobierz informacje o programie"""
@@ -117,10 +123,12 @@ def get_audio_url(podcast_id, auth=None):
     except:
         return None
 
-def fetch_all_episodes(program_id, max_episodes=100):
-    """Pobierz wszystkie odcinki programu (z limitem)"""
+def fetch_all_episodes_checked(program_id, max_episodes=100):
+    """Pobierz odcinki programu (z limitem): (lista, czy_kompletna).
+    Lista jest niekompletna, gdy pobranie którejś strony się nie udało."""
     all_episodes = []
     page = 0
+    complete = True
     
     while len(all_episodes) < max_episodes:
         try:
@@ -142,12 +150,48 @@ def fetch_all_episodes(program_id, max_episodes=100):
                 
         except Exception as e:
             print(f"Błąd pobierania strony {page}: {e}")
+            complete = False
             break
     
-    return all_episodes[:max_episodes]
+    return all_episodes[:max_episodes], complete
 
-def generate_rss_feed(program_id, output_file, max_episodes=50, include_exclusive=False, auth=None):
-    """Generuj plik RSS dla danego programu"""
+def fetch_all_episodes(program_id, max_episodes=100):
+    """Pobierz wszystkie odcinki programu (z limitem)"""
+    return fetch_all_episodes_checked(program_id, max_episodes)[0]
+
+def load_cached_urls(path, program_id):
+    """Adresy audio z poprzedniego pliku RSS: {id odcinka: adres}. Pusty słownik, gdy pliku nie ma
+    albo jest uszkodzony (wtedy po prostu pytamy o wszystko)."""
+    try:
+        root = ET.parse(path).getroot()
+    except Exception:
+        return {}
+    prefix = f"radio357-{program_id}-"
+    cached = {}
+    for item in root.iter('item'):
+        guid = item.find('guid')
+        enclosure = item.find('enclosure')
+        if guid is None or enclosure is None or not guid.text or not guid.text.startswith(prefix):
+            continue
+        url = enclosure.get('url')
+        if url:
+            cached[guid.text[len(prefix):]] = url
+    return cached
+
+def needs_lookup(episode_id, published_at, cached, now_ms, refresh=False):
+    """Czy trzeba zapytać o adres audio: nowy odcinek, świeży albo wymuszone odświeżenie."""
+    if refresh or episode_id not in cached:
+        return True
+    if not isinstance(published_at, (int, float)):
+        return True
+    return now_ms - published_at < FRESH_DAYS * 86400 * 1000
+
+def generate_rss_feed(program_id, output_file, max_episodes=50, include_exclusive=False, auth=None,
+                      refresh_urls=False, throttle=0.0):
+    """Generuj plik RSS dla danego programu.
+
+    Adresy audio starszych odcinków są brane z poprzedniego pliku (refresh_urls=True pyta o wszystkie),
+    throttle to przerwa w sekundach po każdym zapytaniu do bramki."""
     
     print(f"Generowanie RSS feed dla programu ID: {program_id}")
     
@@ -168,8 +212,21 @@ def generate_rss_feed(program_id, output_file, max_episodes=50, include_exclusiv
         print(f"Pobieranie wszystkich dostępnych odcinków...")
     else:
         print(f"Pobieranie odcinków (maksymalnie {max_episodes})...")
-    episodes = fetch_all_episodes(program_id, max_episodes)
+    episodes, complete = fetch_all_episodes_checked(program_id, max_episodes)
     print(f"Znaleziono: {len(episodes)} odcinków")
+    
+    # Niepełna lista nie może zastąpić dobrego pliku (ani zacząć nowego)
+    if not complete:
+        print("✗ Lista odcinków jest niekompletna, zostawiam poprzedni plik bez zmian")
+        return False
+    if not episodes and os.path.exists(output_file):
+        print("✗ API nie zwróciło żadnych odcinków, a plik już istnieje: zostawiam go bez zmian")
+        return False
+    
+    cached = {} if refresh_urls else load_cached_urls(output_file, program_id)
+    now_ms = time.time() * 1000
+    asked_count = 0
+    reused_count = 0
     
     # Utwórz RSS feed
     rss = Element('rss', {
@@ -243,8 +300,20 @@ def generate_rss_feed(program_id, output_file, max_episodes=50, include_exclusiv
             skipped_count += 1
             continue
         
-        # Pobierz URL audio
-        audio_url = get_audio_url(episode_id, auth)
+        # Pobierz URL audio: starsze odcinki z poprzedniego pliku, o nowe i świeże pytamy
+        if needs_lookup(episode_id, published_at, cached, now_ms, refresh_urls):
+            audio_url = get_audio_url(episode_id, auth)
+            asked_count += 1
+            if throttle:
+                time.sleep(throttle)
+            if not audio_url and episode_id in cached:
+                audio_url = cached[episode_id]          # bramka zawiodła: zostaje to, co było
+                print(f"  ↺ Zostawiono poprzedni adres: {episode_title}")
+        else:
+            audio_url = cached[episode_id]
+            reused_count += 1
+        # API potrafi zwrócić adres ze spacją na początku: czytniki RSS mogą go nie przyjąć
+        audio_url = audio_url.strip() if audio_url else audio_url
         
         if not audio_url:
             if not is_free:
@@ -342,13 +411,22 @@ def generate_rss_feed(program_id, output_file, max_episodes=50, include_exclusiv
     # Zapisz do pliku
     xml_str = minidom.parseString(tostring(rss, encoding='utf-8')).toprettyxml(indent="  ", encoding='utf-8')
     
-    with open(output_file, 'wb') as f:
-        f.write(xml_str)
+    # Zapis atomowy: najpierw plik tymczasowy, potem podmiana (przerwanie nie ucina feedu)
+    temp_file = f"{output_file}.tmp"
+    try:
+        with open(temp_file, 'wb') as f:
+            f.write(xml_str)
+        os.replace(temp_file, output_file)
+    except BaseException:
+        if os.path.exists(temp_file):
+            os.remove(temp_file)
+        raise
     
     print(f"\n{'='*60}")
     print(f"✓ RSS feed zapisany: {output_file}")
     print(f"  Dodano odcinków: {added_count}")
     print(f"  Pominięto: {skipped_count}")
+    print(f"  Zapytań o adres audio: {asked_count}, z poprzedniego pliku: {reused_count}")
     print(f"{'='*60}")
     
     return True
@@ -366,6 +444,8 @@ def main():
     parser.add_argument('--login-email', help='Email do logowania (dla treści patronów)')
     parser.add_argument('--login-password', help='Hasło do logowania (dla treści patronów)')
     parser.add_argument('--token-file', help=f'Plik z tokenami (domyślnie: {TOKEN_FILE})')
+    parser.add_argument('--refresh-urls', action='store_true', help='Zapytaj o adres audio każdego odcinka (domyślnie starsze są brane z poprzedniego pliku)')
+    parser.add_argument('--throttle', type=float, default=0.0, help='Przerwa w sekundach po każdym zapytaniu o adres audio')
     
     args = parser.parse_args()
     
@@ -393,7 +473,9 @@ def main():
         args.output,
         max_episodes=args.max_episodes,
         include_exclusive=not args.free_only,  # Domyślnie True, chyba że --free-only
-        auth=auth
+        auth=auth,
+        refresh_urls=args.refresh_urls,
+        throttle=args.throttle
     )
 
 if __name__ == "__main__":

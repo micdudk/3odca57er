@@ -29,6 +29,27 @@ python3 generate_rss_feed.py 100064080
 python3 generate_all_feeds.py
 ```
 
+Przy kolejnych uruchomieniach generator **pyta bramkę Radia 357 o adres audio tylko dla nowych
+i świeżych odcinków** (młodszych niż 21 dni). Adresy starszych bierze z poprzedniego pliku RSS,
+więc odświeżenie feedu z setkami odcinków trwa sekundy, a nie minuty.
+
+```bash
+python3 generate_all_feeds.py --refresh-urls   # zapytaj o adres każdego odcinka (np. raz w tygodniu)
+python3 generate_all_feeds.py --throttle 0.05  # przerwa 0,05 s po każdym zapytaniu (pierwsze budowanie dużych feedów)
+```
+
+W `config.txt` można ograniczyć feed dużej audycji do N najnowszych odcinków komentarzem nad ID
+(dla starszego kodu to zwykły komentarz, więc audycja nie znika z listy):
+
+```
+# limit 150
+# Ranek
+26
+```
+
+Plik RSS jest zapisywany atomowo, a niepełna lista odcinków z API (błąd strony albo pusta odpowiedź przy
+istniejącym feedzie) **nie nadpisuje** poprzedniego pliku. Nazwy plików to same litery ASCII, cyfry i `_`.
+
 ### Według autora
 ```bash
 # Interaktywnie - wybierz z listy

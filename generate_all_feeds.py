@@ -6,28 +6,51 @@ Generator wielu RSS feedów na podstawie pliku konfiguracyjnego
 import os
 import sys
 import re
+import unicodedata
 from pathlib import Path
 from generate_rss_feed import generate_rss_feed, Auth, TOKEN_FILE, get_program_info
 import argparse
 import getpass
 
-def load_program_ids(config_file):
-    """Wczytaj listę ID programów z pliku tekstowego"""
+LIMIT_LINE = re.compile(r'^#\s*limit\s*[:=]?\s*(\d+)\s*$', re.IGNORECASE)
+
+def load_programs(config_file):
+    """Wczytaj z pliku listę programów: [(id, limit odcinków albo None)].
+
+    Limit podaje się komentarzem nad ID i dotyczy tylko następnego ID, np.:
+        # limit 150
+        26
+    Dla starszego kodu to zwykły komentarz, więc audycja nie znika z listy.
+    """
     try:
         with open(config_file, 'r', encoding='utf-8') as f:
-            program_ids = []
+            programs = []
+            limit = None
             for line in f:
                 line = line.strip()
-                # Pomiń puste linie i komentarze
-                if not line or line.startswith('#'):
+                if not line:
+                    continue
+                if line.startswith('#'):
+                    found = LIMIT_LINE.match(line)
+                    if found and int(found.group(1)) > 0:
+                        limit = int(found.group(1))
                     continue
                 # Weź tylko ID (same cyfry)
                 if line.isdigit():
-                    program_ids.append(line)
-            return program_ids
+                    programs.append((line, limit))
+                    limit = None
+            return programs
     except FileNotFoundError:
         print(f"✗ Nie znaleziono pliku konfiguracyjnego: {config_file}")
         sys.exit(1)
+
+def load_program_ids(config_file):
+    """Wczytaj listę ID programów z pliku tekstowego"""
+    return [program_id for program_id, _ in load_programs(config_file)]
+
+def episodes_to_fetch(max_episodes, limit):
+    """Ile odcinków pobrać: mniejsze z ogólnego limitu i limitu audycji."""
+    return min(max_episodes, limit) if limit else max_episodes
 
 def slugify(text):
     """Konwertuj tekst na slug (nazwa_pliku)"""
@@ -40,6 +63,8 @@ def slugify(text):
     }
     for pl, ascii in replacements.items():
         text = text.replace(pl, ascii)
+    # Inne akcenty (np. "Caffè" -> "Caffe"): nazwa pliku ma być samym ASCII, inaczej Radio 2.0 jej nie zobaczy
+    text = unicodedata.normalize('NFKD', text).encode('ascii', 'ignore').decode('ascii')
     
     # Usuń znaki specjalne, zostaw tylko litery, cyfry, spacje i myślniki
     text = re.sub(r'[^\w\s-]', '', text)
@@ -75,6 +100,8 @@ Plik konfiguracyjny zawiera ID programów (jeden per linia):
     parser.add_argument('-n', '--max-episodes', type=int, default=50, help='Maksymalna liczba odcinków (domyślnie: 50)')
     parser.add_argument('--all', action='store_true', help='Pobierz wszystkie dostępne odcinki (ignoruje -n)')
     parser.add_argument('--free-only', action='store_true', help='Pobierz tylko darmowe odcinki (bez treści dla patronów)')
+    parser.add_argument('--refresh-urls', action='store_true', help='Zapytaj o adres audio każdego odcinka (domyślnie starsze są brane z poprzedniego pliku)')
+    parser.add_argument('--throttle', type=float, default=0.0, help='Przerwa w sekundach po każdym zapytaniu o adres audio')
     parser.add_argument('--login', action='store_true', help='Zaloguj się (dla treści tylko dla patronów)')
     parser.add_argument('--email', help='Email do logowania')
     parser.add_argument('--password', help='Hasło')
@@ -82,8 +109,10 @@ Plik konfiguracyjny zawiera ID programów (jeden per linia):
     
     args = parser.parse_args()
     
-    # Wczytaj listę ID programów
-    program_ids = load_program_ids(args.config)
+    # Wczytaj listę programów (z ewentualnymi limitami odcinków)
+    programs = load_programs(args.config)
+    program_ids = [program_id for program_id, _ in programs]
+    limits = dict(programs)
     
     if not program_ids:
         print("✗ Brak programów w pliku konfiguracyjnym")
@@ -144,7 +173,8 @@ Plik konfiguracyjny zawiera ID programów (jeden per linia):
             filename_slug = f"program_{program_id}"
         output_file = os.path.join(args.output_dir, f"{filename_slug}.xml")
         
-        print(f"[{i}/{len(program_ids)}] {program_name} (ID: {program_id})")
+        limit_note = f", tylko {limits[program_id]} najnowszych" if limits.get(program_id) else ""
+        print(f"[{i}/{len(program_ids)}] {program_name} (ID: {program_id}{limit_note})")
         print(f"  └─ Plik: {output_file}")
         
         # Generuj feed
@@ -152,9 +182,11 @@ Plik konfiguracyjny zawiera ID programów (jeden per linia):
             success = generate_rss_feed(
                 program_id,
                 output_file,
-                max_episodes=max_episodes,
+                max_episodes=episodes_to_fetch(max_episodes, limits.get(program_id)),
                 include_exclusive=include_exclusive,
-                auth=auth
+                auth=auth,
+                refresh_urls=args.refresh_urls,
+                throttle=args.throttle
             )
             if success:
                 success_count += 1
