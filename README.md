@@ -75,6 +75,20 @@ python3 download_from_feed.py feeds/piotr_stelmach.xml
 python3 download_from_feed.py feeds/369.xml -o ~/Podcasts/369
 ```
 
+## 📻 Podcasty Polskiego Radia (Trójka, Dwójka, Czwórka)
+
+Polskie Radio ma oficjalne feedy RSS (`https://www.polskieradio.pl/rss/<id>`), ale tylko dla podcastów
+z włączonym RSS. Skrypt czyta wszystkie strony listy podcastów stacji i sprawdza, które feedy działają:
+
+```bash
+python3 polskieradio_podcasts.py                    # tabela: Trójka, Dwójka i Czwórka
+python3 polskieradio_podcasts.py --only-feeds       # tylko z feedem
+python3 polskieradio_podcasts.py --config > polskieradio.txt   # lista ID do konfiguracji
+python3 polskieradio_podcasts.py --stations dwojka  # wybrane stacje
+```
+
+Lista pochodzi z danych w kodzie strony, więc zmiana strony może ją zepsuć (skrypt powie to wprost).
+
 ## 📂 Pliki
 
 ```
@@ -85,6 +99,7 @@ generate_author_feed_by_id.py   # Feed (autor/autorzy)
 list_authors.py                 # Lista autorów
 download_from_feed.py           # Pobieranie z RSS
 config.txt                      # ID programów (po jednym na linię)
+polskieradio_podcasts.py        # Podcasty Polskiego Radia z feedem RSS
 ```
 
 ## 💡 Wskazówki
