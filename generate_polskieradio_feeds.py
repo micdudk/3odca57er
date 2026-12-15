@@ -14,6 +14,8 @@ Błąd pobierania albo pusta odpowiedź (podcast bez RSS) nigdy nie nadpisuje po
 Pliki innych feedów (np. 357) też nie są nadpisywane: wtedy nazwa dostaje końcówkę _pr.
 """
 import argparse
+import concurrent.futures
+import datetime
 import email.utils
 import os
 import re
@@ -30,6 +32,7 @@ sys.dont_write_bytecode = True
 ITUNES = "http://www.itunes.com/dtds/podcast-1.0.dtd"
 MARKER = "polskieradio_podcasts"
 LIMIT = 200
+SCRAPED = ("Muzyka", "Folk")      # categories read from the page of a podcast that has no feed
 RETRIES = 2
 BACKOFF = 2.0                      # seconds; doubled with every retry
 ET.register_namespace("itunes", ITUNES)
@@ -43,6 +46,48 @@ def _text(parent, name):
     return (parent.findtext(name) or "").strip()
 
 
+def _render(podcast, title, description, language, image_url, author, category, episodes, limit):
+    """The XML of a feed like the ones of Radio 357. episodes: dicts with when (a time stamp), title, guid,
+    pub (the date as text), description, url, type, length, duration; the newest `limit` are written."""
+    episodes = sorted(episodes, key=lambda e: e["when"], reverse=True)[:limit]
+    page = "%s/podcasty/%s" % (pp.BASE, podcast["slug"])
+    out = ET.Element("rss", version="2.0")
+    chan = ET.SubElement(out, "channel")
+    ET.SubElement(chan, "title").text = title
+    ET.SubElement(chan, "link").text = page
+    ET.SubElement(chan, "description").text = description or title
+    ET.SubElement(chan, "language").text = language or "pl"
+    ET.SubElement(chan, "generator").text = MARKER
+    station = pp.NAMES.get(podcast.get("station") or "")
+    if station:
+        ET.SubElement(chan, "category").text = station       # which station it belongs to: lists are grouped by it
+    if image_url:
+        picture = ET.SubElement(chan, "image")
+        ET.SubElement(picture, "url").text = image_url
+        ET.SubElement(picture, "title").text = title
+        ET.SubElement(picture, "link").text = page
+    ET.SubElement(chan, _tag("author")).text = author or "Polskie Radio"
+    ET.SubElement(chan, _tag("summary")).text = description or title
+    if image_url:
+        ET.SubElement(chan, _tag("image"), href=image_url)
+    if category:
+        ET.SubElement(chan, _tag("category"), text=category)
+    for episode in episodes:
+        entry = ET.SubElement(chan, "item")
+        ET.SubElement(entry, "title").text = episode["title"]
+        ET.SubElement(entry, "link").text = page
+        ET.SubElement(entry, "guid", isPermaLink="false").text = episode["guid"]
+        ET.SubElement(entry, "pubDate").text = episode["pub"]
+        if episode["description"]:
+            ET.SubElement(entry, "description").text = episode["description"]
+        ET.SubElement(entry, "enclosure", url=episode["url"], type=episode["type"] or "audio/mpeg",
+                      **({"length": episode["length"]} if episode["length"] else {}))
+        if episode["duration"]:
+            ET.SubElement(entry, _tag("duration")).text = str(episode["duration"])
+    ET.indent(out, space="  ") if hasattr(ET, "indent") else None
+    return ET.tostring(out, encoding="utf-8", xml_declaration=True)
+
+
 def build_feed(data, podcast, limit):
     """A feed like the ones of Radio 357, from the feed of Polish Radio. None when there is nothing usable."""
     try:
@@ -53,7 +98,7 @@ def build_feed(data, podcast, limit):
     if channel is None:
         return None
     episodes = []
-    for index, item in enumerate(channel.findall("item")):
+    for item in channel.findall("item"):
         enclosure = item.find("enclosure")
         url = (enclosure.get("url") if enclosure is not None else "") or ""
         if not url.startswith("https://"):
@@ -62,55 +107,39 @@ def build_feed(data, podcast, limit):
             when = email.utils.parsedate_to_datetime(_text(item, "pubDate")).timestamp()
         except (TypeError, ValueError, IndexError):
             when = 0
-        episodes.append((when, -index, item, enclosure, url))
+        episodes.append({"when": when, "title": _text(item, "title"), "guid": _text(item, "guid") or url,
+                         "pub": _text(item, "pubDate"), "description": _text(item, "description"), "url": url,
+                         "type": enclosure.get("type"), "length": enclosure.get("length"),
+                         "duration": _text(item, _tag("duration"))})
     if not episodes:
         return None
-    episodes.sort(key=lambda e: (e[0], e[1]), reverse=True)
-
-    page = "%s/podcasty/%s" % (pp.BASE, podcast["slug"])
-    title = _text(channel, "title") or podcast["title"]
+    # equal dates keep the order of the site: sorted() is stable and the list is reversed afterwards
     image = channel.find(_tag("image"))
     image_url = (image.get("href") if image is not None else "") or _text(channel, "image/url")
-
-    out = ET.Element("rss", version="2.0")
-    chan = ET.SubElement(out, "channel")
-    ET.SubElement(chan, "title").text = title
-    ET.SubElement(chan, "link").text = page
-    ET.SubElement(chan, "description").text = _text(channel, "description") or title
-    ET.SubElement(chan, "language").text = _text(channel, "language") or "pl"
-    ET.SubElement(chan, "generator").text = MARKER
-    station = pp.NAMES.get(podcast.get("station") or "")
-    if station:
-        ET.SubElement(chan, "category").text = station       # which station it belongs to: lists are grouped by it
-    if image_url:
-        picture = ET.SubElement(chan, "image")
-        ET.SubElement(picture, "url").text = image_url
-        ET.SubElement(picture, "title").text = title
-        ET.SubElement(picture, "link").text = page
-    ET.SubElement(chan, _tag("author")).text = _text(channel, _tag("author")) or "Polskie Radio"
-    ET.SubElement(chan, _tag("summary")).text = _text(channel, "description") or title
-    if image_url:
-        ET.SubElement(chan, _tag("image"), href=image_url)
     category = channel.find(_tag("category"))
-    if category is not None and category.get("text"):
-        ET.SubElement(chan, _tag("category"), text=category.get("text"))
+    title = _text(channel, "title") or podcast["title"]
+    return _render(podcast, title, _text(channel, "description"), _text(channel, "language"), image_url,
+                   _text(channel, _tag("author")), category.get("text") if category is not None else "", episodes, limit)
 
-    for when, _, item, enclosure, url in episodes[:limit]:
-        entry = ET.SubElement(chan, "item")
-        ET.SubElement(entry, "title").text = _text(item, "title")
-        ET.SubElement(entry, "link").text = page
-        ET.SubElement(entry, "guid", isPermaLink="false").text = _text(item, "guid") or url
-        ET.SubElement(entry, "pubDate").text = _text(item, "pubDate")
-        description = _text(item, "description")
-        if description:
-            ET.SubElement(entry, "description").text = description
-        ET.SubElement(entry, "enclosure", url=url, type=enclosure.get("type") or "audio/mpeg",
-                      **({"length": enclosure.get("length")} if enclosure.get("length") else {}))
-        duration = _text(item, _tag("duration"))
-        if duration:
-            ET.SubElement(entry, _tag("duration")).text = duration
-    ET.indent(out, space="  ") if hasattr(ET, "indent") else None
-    return ET.tostring(out, encoding="utf-8", xml_declaration=True)
+
+def build_scraped_feed(podcast, episodes, limit):
+    """A feed from the episodes read from the page of a podcast that has no feed. None without episodes."""
+    items = []
+    for episode in episodes:
+        try:
+            moment = datetime.datetime.fromisoformat(episode["published"])
+        except ValueError:
+            continue
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=datetime.timezone.utc)
+        url = pp.audio_url(episode["audio"])
+        items.append({"when": moment.timestamp(), "title": episode["title"], "guid": url,
+                      "pub": email.utils.format_datetime(moment.astimezone(datetime.timezone.utc), usegmt=True),
+                      "description": episode["description"], "url": url, "type": "audio/mpeg", "length": None,
+                      "duration": episode["seconds"] or ""})
+    if not items:
+        return None
+    return _render(podcast, podcast["title"], podcast.get("description", ""), "pl", podcast.get("image", ""), "", "", items, limit)
 
 
 def _ascii(text):
@@ -151,11 +180,31 @@ def _download(fetch, url, retries, log):
     return b""
 
 
-def update(out_dir, podcasts, fetch=pp.get, limit=LIMIT, pause=0.2, log=lambda text: None, retries=RETRIES):
-    """Writes a feed file per podcast. Returns counts: written, same, nofeed, failed."""
+def _download_episodes(fetch, slug, retries):
+    for attempt in range(retries + 1):
+        try:
+            return pp.episodes(slug, fetch)
+        except Exception:
+            if attempt == retries:
+                raise
+            time.sleep(BACKOFF * (2 ** attempt))
+
+
+def _with_audio(episodes, limit, exists):
+    """The newest `limit` episodes whose audio is still on the server (older ones are often gone)."""
+    newest = sorted(episodes, key=lambda e: e["published"], reverse=True)[:limit]
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        present = list(pool.map(lambda e: exists(pp.audio_url(e["audio"])), newest))
+    return [e for e, ok in zip(newest, present) if ok]
+
+
+def update(out_dir, podcasts, fetch=pp.get, limit=LIMIT, pause=0.2, log=lambda text: None, retries=RETRIES, scrape=SCRAPED,
+           exists=pp.audio_exists):
+    """Writes a feed file per podcast. Returns counts: written (from an official feed), scraped (made from the
+    page of a podcast that has no feed, in the categories of `scrape`), same, nofeed, failed."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    stats = dict(written=0, same=0, nofeed=0, failed=0)
+    stats = dict(written=0, scraped=0, same=0, nofeed=0, failed=0)
     taken = set()
     for podcast in podcasts:
         name = feed_name(podcast, taken)
@@ -173,15 +222,29 @@ def update(out_dir, podcasts, fetch=pp.get, limit=LIMIT, pause=0.2, log=lambda t
         finally:
             if pause:
                 time.sleep(pause)
+        scraped = False
         if not body.strip():
-            stats["nofeed"] += 1
-            log("bez feedu: %s" % podcast["title"])
-            continue
-        data = build_feed(body, podcast, limit)
-        if data is None:
-            stats["failed"] += 1
-            log("BŁĄD %s: feed bez odcinków albo uszkodzony" % podcast["title"])
-            continue
+            if (podcast.get("category") or "").strip() not in scrape:
+                stats["nofeed"] += 1
+                log("bez feedu: %s" % podcast["title"])
+                continue
+            try:
+                found = _download_episodes(fetch, podcast["slug"], retries)
+                data = build_scraped_feed(podcast, _with_audio(found, limit, exists), limit)
+            except Exception as error:
+                data = None
+                log("BŁĄD %s: nie udało się odczytać strony: %s" % (podcast["title"], error))
+            scraped = True
+            if data is None:
+                stats["failed"] += 1
+                log("BŁĄD %s: strona bez odcinków z działającym audio" % podcast["title"])
+                continue
+        else:
+            data = build_feed(body, podcast, limit)
+            if data is None:
+                stats["failed"] += 1
+                log("BŁĄD %s: feed bez odcinków albo uszkodzony" % podcast["title"])
+                continue
         if path.exists() and path.read_bytes() == data:
             stats["same"] += 1
             continue
@@ -189,8 +252,8 @@ def update(out_dir, podcasts, fetch=pp.get, limit=LIMIT, pause=0.2, log=lambda t
         part.write_bytes(data)
         os.chmod(part, 0o644)
         os.replace(part, path)
-        stats["written"] += 1
-        log("zapisano %s" % path.name)
+        stats["scraped" if scraped else "written"] += 1
+        log("zapisano %s%s" % (path.name, " (ze strony)" if scraped else ""))
     return stats
 
 
@@ -200,6 +263,8 @@ def main():
     parser.add_argument("--stations", default=",".join(pp.STATIONS), help="np. trojka,dwojka,czworka")
     parser.add_argument("--limit", type=int, default=LIMIT, help="ile najnowszych odcinków w feedzie (domyślnie %d)" % LIMIT)
     parser.add_argument("--pause", type=float, default=0.2, help="przerwa między podcastami (s)")
+    parser.add_argument("--scrape-categories", default=",".join(SCRAPED),
+                        help="kategorie podcastów bez RSS, które czytamy ze strony (domyślnie: %s; pusty tekst wyłącza)" % ",".join(SCRAPED))
     parser.add_argument("--verbose", action="store_true", help="w logu także każdy zapisany plik i podcast bez feedu")
     args = parser.parse_args()
     stations = [s.strip() for s in args.stations.split(",") if s.strip()]
@@ -213,9 +278,10 @@ def main():
         say("BŁĄD: nie udało się pobrać listy podcastów: %s. Poprzednie pliki zostają." % error)
         sys.exit(1)
     quiet = lambda text: say(text) if text.startswith("BŁĄD") else None
-    stats = update(args.output_dir, rows, limit=args.limit, pause=args.pause, log=say if args.verbose else quiet)
-    say("podcastów %d: zapisano %d, bez zmian %d, bez feedu %d, błędy %d" % (
-        len(rows), stats["written"], stats["same"], stats["nofeed"], stats["failed"]))
+    scrape = tuple(c.strip() for c in args.scrape_categories.split(",") if c.strip())
+    stats = update(args.output_dir, rows, limit=args.limit, pause=args.pause, log=say if args.verbose else quiet, scrape=scrape)
+    say("podcastów %d: zapisano %d (ze strony %d), bez zmian %d, bez feedu %d, błędy %d" % (
+        len(rows), stats["written"] + stats["scraped"], stats["scraped"], stats["same"], stats["nofeed"], stats["failed"]))
 
 
 if __name__ == "__main__":

@@ -95,6 +95,12 @@ Lista pochodzi z danych w kodzie strony, więc zmiana strony może ją zepsuć (
 python3 generate_polskieradio_feeds.py --output-dir /storage/radio/RSS
 ```
 
+**Podcasty bez oficjalnego RSS** w kategoriach muzycznych (domyślnie `Muzyka` i `Folk`, np. Aksamit, Trójkowy Ekspres,
+Jazzowy Klub Dwójki) są czytane ze strony podcastu (odcinki są w jej kodzie, audio pod stałym adresem
+`cdn6.polskieradio.pl/cms/dev/audio/all/<id>/audio.mp3`) i zapisywane jako zwykłe feedy. Odcinki, których audio zniknęło
+z serwera (starsze odcinki bywają usuwane), są pomijane. Kategorie zmienisz opcją `--scrape-categories` (pusty tekst wyłącza).
+Ten tryb zależy od układu strony: przy zmianie skrypt zgłasza błąd i zostawia poprzedni plik. Przebieg trwa kilka minut.
+
 Dla każdego podcastu z oficjalnym feedem zapisuje `<slug>.xml` (małe litery ASCII, cyfry i `_`; nazwa nie
 koliduje z feedami 357: obcego pliku nie nadpisuje) z najnowszymi `--limit` odcinków (domyślnie 200). Błąd
 pobierania albo pusta odpowiedź nigdy nie kasują poprzedniego pliku. Pełny przebieg trwa około minuty; wystarczy
