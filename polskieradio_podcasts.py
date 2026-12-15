@@ -21,11 +21,13 @@ import json
 import re
 import sys
 import time
+import urllib.error
 import urllib.request
 
 sys.dont_write_bytecode = True
 
 BASE = "https://www.polskieradio.pl"
+CDN = "https://cdn6.polskieradio.pl"
 STATIONS = ("trojka", "dwojka", "czworka")
 NAMES = {"trojka": "Trójka", "dwojka": "Dwójka", "czworka": "Czwórka", "jedynka": "Jedynka"}
 MAX_PAGES = 30
@@ -65,7 +67,10 @@ def parse_podcasts(text):
         if not (isinstance(item.get("title"), str) and isinstance(item.get("slug"), str) and isinstance(item.get("brand"), dict)):
             continue                                    # an author, an episode, something else
         category = item.get("category")
+        picture = item.get("mainImage")
         found.setdefault(item["id"], {
+            "description": item["description"].strip() if isinstance(item.get("description"), str) else "",
+            "image": picture.get("uri", "") if isinstance(picture, dict) else "",
             "id": item["id"],
             "title": item["title"].strip(),
             "slug": item["slug"],
@@ -74,6 +79,60 @@ def parse_podcasts(text):
             "latest": (item.get("latestEpisodePublishedAt") or "")[:10],
         })
     return list(found.values())
+
+
+def parse_episodes(text):
+    """Episodes with audio found in the data of a podcast's page: id, title, description, seconds, published, audio."""
+    decoder = json.JSONDecoder()
+    found = {}
+    for match in re.finditer(r'\{\s*"id"\s*:\s*"(%s)"' % UUID, text):
+        try:
+            item, _ = decoder.raw_decode(text, match.start())
+        except ValueError:
+            continue
+        audio = item.get("externalAudioId")
+        if not (isinstance(audio, str) and re.fullmatch(UUID, audio) and isinstance(item.get("title"), str)
+                and isinstance(item.get("publishDate"), str)):
+            continue                                    # a podcast, an author, an episode of video only
+        found.setdefault(item["id"], {
+            "id": item["id"],
+            "title": item["title"].strip(),
+            "description": item["description"].strip() if isinstance(item.get("description"), str) else "",
+            "seconds": item["audioDuration"] if isinstance(item.get("audioDuration"), int) else 0,
+            "published": item["publishDate"],
+            "audio": audio,
+        })
+    return list(found.values())
+
+
+def audio_exists(url):
+    """Is the audio still on the server? Only a clear 'no' (not found, forbidden, gone) says it is not;
+    a network error or a server error is not a reason to drop an episode."""
+    request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "Mozilla/5.0 (podcasty-pr)"})
+    try:
+        with urllib.request.urlopen(request, timeout=30):
+            return True
+    except urllib.error.HTTPError as error:
+        return error.code not in (403, 404, 410)
+    except Exception:
+        return True
+
+
+def audio_url(audio_id):
+    return "%s/cms/dev/audio/all/%s/audio.mp3" % (CDN, audio_id)
+
+
+def episodes(slug, fetch=get):
+    """All episodes with audio of a podcast, from every page of it."""
+    url = "%s/podcasty/%s" % (BASE, slug)
+    status, body = fetch(url)
+    text = decode_payload(body.decode("utf-8", "replace"))
+    found = parse_episodes(text)
+    for number in range(2, min(total_pages(text), MAX_PAGES) + 1):
+        status, body = fetch("%s?page=%d" % (url, number))
+        known = {e["id"] for e in found}
+        found += [e for e in parse_episodes(decode_payload(body.decode("utf-8", "replace"))) if e["id"] not in known]
+    return found
 
 
 def total_pages(text):

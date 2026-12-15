@@ -60,6 +60,86 @@ class Parsing(unittest.TestCase):
         self.assertEqual(pp.total_pages("nic"), 1)
 
 
+def episode(eid, audio, title, date, seconds=8105, slug=None):
+    return {"id": eid, "title": title, "description": "Opis \"%s\"" % title, "audioDuration": seconds, "videoDuration": None,
+            "slug": slug or "odc-" + eid[:4], "publishDate": date, "externalAudioId": audio, "externalVideoId": None,
+            "mainImage": {"uri": "https://cdn6.polskieradio.pl/cdn/x/img.jpg"}, "authors": []}
+
+
+class Episodes(unittest.TestCase):
+    A1, A2 = "7ece4eee-8bdf-48c4-85b3-7cfc63bed1c6", "1111aaaa-2222-4333-8444-555566667777"
+    E1, E2, E3 = "c99a3351-0c6c-4a23-a681-4356b605e158", "d0000000-0000-4000-8000-000000000002", "d0000000-0000-4000-8000-000000000003"
+
+    def text(self, items, total=1):
+        return pp.decode_payload(page(items, total=total))
+
+    def test_episodes_with_audio(self):
+        text = self.text([episode(self.E1, self.A1, "Ekspresowa klasyka", "2026-11-28T13:00:00+01:00"),
+                          episode(self.E2, self.A2, 'Z "cudzysłowem" i ą', "2026-11-21T13:00:00+01:00", seconds=7000)])
+        found = pp.parse_episodes(text)
+        self.assertEqual([(e["id"], e["audio"], e["title"], e["seconds"], e["published"]) for e in found], [
+            (self.E1, self.A1, "Ekspresowa klasyka", 8105, "2026-11-28T13:00:00+01:00"),
+            (self.E2, self.A2, 'Z "cudzysłowem" i ą', 7000, "2026-11-21T13:00:00+01:00")])
+        self.assertEqual(found[0]["description"], 'Opis "Ekspresowa klasyka"')
+
+    def test_an_episode_listed_several_times_counts_once_and_one_without_audio_not_at_all(self):
+        a = episode(self.E1, self.A1, "A", "2026-11-28T13:00:00+01:00")
+        video = episode(self.E3, None, "Tylko wideo", "2026-11-20T13:00:00+01:00")
+        text = self.text([a, a, a, video, podcast(ID1, "Podcast", "p")])
+        self.assertEqual([e["id"] for e in pp.parse_episodes(text)], [self.E1])
+
+    def test_the_podcast_carries_its_description_and_picture(self):
+        item = podcast(ID1, "Aksamit", "aksamit")
+        item["description"] = "O muzyce"
+        item["mainImage"] = {"uri": "https://cdn6.polskieradio.pl/cdn/a/img.jpg"}
+        found = pp.parse_podcasts(self.text([item]))[0]
+        self.assertEqual((found["description"], found["image"]), ("O muzyce", "https://cdn6.polskieradio.pl/cdn/a/img.jpg"))
+
+    def test_all_pages_of_a_podcast(self):
+        pages = [page([episode(self.E1, self.A1, "A", "2026-11-28T13:00:00+01:00")], total=2, current=1),
+                 page([episode(self.E2, self.A2, "B", "2026-11-21T13:00:00+01:00")], total=2, current=2)]
+        asked = []
+
+        def fetch(url, limit=None):
+            asked.append(url)
+            return 200, pages[int(url.split("page=")[1]) - 1 if "page=" in url else 0].encode("utf-8")
+        found = pp.episodes("aksamit", fetch)
+        self.assertEqual([e["title"] for e in found], ["A", "B"])
+        self.assertEqual(len(asked), 2)
+
+    def test_the_audio_address(self):
+        self.assertEqual(pp.audio_url(self.A1), "https://cdn6.polskieradio.pl/cms/dev/audio/all/%s/audio.mp3" % self.A1)
+
+
+class AudioExists(unittest.TestCase):
+    def test_gone_only_when_the_server_says_so(self):
+        import urllib.error
+        import urllib.request
+        real = urllib.request.urlopen
+
+        class Answer:
+            def __init__(self, status, kind):
+                self.status, self.headers = status, {"Content-Type": kind}
+
+        def fake(code):
+            def opener(request, timeout=None):
+                if isinstance(code, Exception):
+                    raise code
+                return code
+            return opener
+
+        try:
+            for answer, expected in [(Answer(200, "audio/mpeg"), True),
+                                     (urllib.error.HTTPError("u", 404, "nie ma", {}, None), False),
+                                     (urllib.error.HTTPError("u", 403, "nie wolno", {}, None), False),
+                                     (urllib.error.HTTPError("u", 500, "blad", {}, None), True),     # unknown: not a reason to drop
+                                     (OSError("sieć"), True)]:
+                urllib.request.urlopen = fake(answer)
+                self.assertEqual(pp.audio_exists("https://cdn6.polskieradio.pl/x.mp3"), expected, answer)
+        finally:
+            urllib.request.urlopen = real
+
+
 class Site(unittest.TestCase):
     def fake(self, pages, feeds):
         """get(url, limit): the listing pages by number, feeds by id."""

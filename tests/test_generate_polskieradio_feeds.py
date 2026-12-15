@@ -100,6 +100,133 @@ class Build(unittest.TestCase):
         self.assertIsNone(self.build(official([])))                                # no episodes
 
 
+def page_of(episodes, total=1, current=1):
+    """A page of a podcast on the site: the data sits in script tags."""
+    import json
+    payload = "7:" + json.dumps({"currentPage": current, "totalPages": total}) + "\n8:" + json.dumps({"items": episodes}, ensure_ascii=False)
+    return "<html>" + "".join('<script>self.__next_f.push([1,%s])</script>' % json.dumps(c) for c in (payload[:len(payload) // 2], payload[len(payload) // 2:])) + "</html>"
+
+
+def ep(n, audio="a", day=28, seconds=8105):
+    return {"id": "e0000000-0000-4000-8000-%012d" % n, "title": "Odcinek %d" % n, "description": "Opis %d" % n, "audioDuration": seconds,
+            "slug": "odc-%d" % n, "publishDate": "2026-11-%02dT13:00:00+01:00" % day, "externalAudioId": "a000000%d-0000-4000-8000-000000000000" % n,
+            "externalVideoId": None}
+
+
+MUSIC = {"id": "f13aa167-6cb8-4a5a-b9a4-0ca86d28a055", "title": "Trójkowy Ekspres", "slug": "trojkowy-ekspres", "station": "trojka",
+         "category": "Muzyka", "description": "Muzyczny magazyn", "image": "https://cdn6.polskieradio.pl/cdn/x/img.jpg"}
+
+
+class Scraped(unittest.TestCase):
+    def build(self, episodes, limit=200, podcast=MUSIC):
+        return ET.fromstring(g.build_scraped_feed(podcast, [
+            {"id": e["id"], "title": e["title"], "description": e["description"], "seconds": e["audioDuration"],
+             "published": e["publishDate"], "audio": e["externalAudioId"]} for e in episodes], limit))
+
+    def test_a_feed_like_the_others(self):
+        root = self.build([ep(1, day=28), ep(2, day=21)])
+        channel = root.find("channel")
+        self.assertEqual(channel.findtext("title"), "Trójkowy Ekspres")
+        self.assertEqual(channel.findtext("description"), "Muzyczny magazyn")
+        self.assertEqual(channel.findtext("category"), "Trójka")
+        self.assertEqual(channel.findtext("generator"), "polskieradio_podcasts")
+        self.assertEqual(channel.find(ITUNES + "image").get("href"), "https://cdn6.polskieradio.pl/cdn/x/img.jpg")
+        first = channel.findall("item")[0]
+        self.assertEqual(first.findtext("title"), "Odcinek 1")
+        self.assertEqual(first.find("enclosure").get("url"), "https://cdn6.polskieradio.pl/cms/dev/audio/all/a0000001-0000-4000-8000-000000000000/audio.mp3")
+        self.assertEqual(first.findtext("guid"), first.find("enclosure").get("url"))
+        self.assertEqual(first.findtext(ITUNES + "duration"), "8105")
+        self.assertEqual(first.findtext("pubDate"), "Sat, 28 Nov 2026 12:00:00 GMT")
+
+    def test_newest_first_and_limited(self):
+        items = self.build([ep(1, day=10), ep(2, day=28), ep(3, day=20)], limit=2).find("channel").findall("item")
+        self.assertEqual([i.findtext("title") for i in items], ["Odcinek 2", "Odcinek 3"])
+
+    def test_no_episodes_gives_nothing(self):
+        self.assertIsNone(g.build_scraped_feed(MUSIC, [], 200))
+
+
+class UpdateScraped(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.out = Path(tmp.name)
+        g.BACKOFF = 0
+        self.pages = {MUSIC["slug"]: [page_of([ep(1, day=28), ep(2, day=21)], total=2, current=1), page_of([ep(3, day=14)], total=2, current=2)]}
+        self.empty_feed = {MUSIC["id"]: b""}
+
+    def fetch(self, url, limit=None):
+        if "/podcasty/" in url:
+            slug = url.split("/podcasty/")[1].split("?")[0]
+            number = int(url.split("page=")[1]) if "page=" in url else 1
+            if slug not in self.pages:
+                raise IOError("404")
+            return 200, self.pages[slug][number - 1].encode("utf-8")
+        return 200, self.empty_feed.get(url.rsplit("/", 1)[1], b"")
+
+    def run_update(self, podcasts=None, **options):
+        options.setdefault("exists", lambda url: True)
+        return g.update(self.out, podcasts or [MUSIC], self.fetch, 200, pause=0, log=lambda text: None, **options)
+
+    def test_a_music_podcast_without_a_feed_is_read_from_its_pages(self):
+        stats = self.run_update()
+        self.assertEqual((stats["scraped"], stats["nofeed"], stats["failed"]), (1, 0, 0))
+        items = ET.parse(self.out / "trojkowy_ekspres.xml").getroot().find("channel").findall("item")
+        self.assertEqual(len(items), 3)                      # from both pages
+
+    def test_another_category_without_a_feed_stays_without(self):
+        stats = self.run_update([dict(MUSIC, category="Kultura")])
+        self.assertEqual((stats["scraped"], stats["nofeed"]), (0, 1))
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_the_official_feed_wins_when_there_is_one(self):
+        official_feed = official(eps(2), title="Trójkowy Ekspres")
+        self.empty_feed[MUSIC["id"]] = official_feed
+        stats = self.run_update()
+        self.assertEqual((stats["written"], stats["scraped"]), (1, 0))
+
+    def test_scraping_can_be_switched_off(self):
+        stats = self.run_update(scrape=())
+        self.assertEqual((stats["scraped"], stats["nofeed"]), (0, 1))
+
+    def test_a_failure_keeps_the_previous_file(self):
+        self.run_update()
+        old = (self.out / "trojkowy_ekspres.xml").read_bytes()
+        del self.pages[MUSIC["slug"]]                       # the page is gone
+        stats = self.run_update()
+        self.assertEqual((stats["failed"], stats["scraped"]), (1, 0))
+        self.assertEqual((self.out / "trojkowy_ekspres.xml").read_bytes(), old)
+
+    def test_a_page_without_episodes_keeps_the_previous_file(self):
+        self.run_update()
+        old = (self.out / "trojkowy_ekspres.xml").read_bytes()
+        self.pages[MUSIC["slug"]] = [page_of([])]
+        stats = self.run_update()
+        self.assertEqual((stats["failed"], (self.out / "trojkowy_ekspres.xml").read_bytes()), (1, old))
+
+    def test_a_second_run_changes_nothing(self):
+        self.run_update()
+        stats = self.run_update()
+        self.assertEqual((stats["written"], stats["scraped"], stats["same"]), (0, 0, 1))
+
+    def test_episodes_whose_audio_is_gone_from_the_server_are_left_out(self):
+        gone = "a0000002"                                   # the audio of episode 2
+        stats = self.run_update(exists=lambda url: gone not in url)
+        titles = [i.findtext("title") for i in ET.parse(self.out / "trojkowy_ekspres.xml").getroot().find("channel").findall("item")]
+        self.assertEqual((stats["scraped"], titles), (1, ["Odcinek 1", "Odcinek 3"]))
+
+    def test_when_no_audio_is_left_the_previous_file_stays(self):
+        self.run_update()
+        old = (self.out / "trojkowy_ekspres.xml").read_bytes()
+        stats = self.run_update(exists=lambda url: False)
+        self.assertEqual((stats["failed"], (self.out / "trojkowy_ekspres.xml").read_bytes()), (1, old))
+
+    def test_only_the_newest_episodes_are_checked(self):
+        asked = []
+        g.update(self.out, [MUSIC], self.fetch, 2, pause=0, log=lambda text: None, exists=lambda url: asked.append(url) or True)
+        self.assertEqual(len(asked), 2)
+
+
 class Names(unittest.TestCase):
     def test_letters_digits_and_underscores_only(self):
         self.assertEqual(g.feed_name({"slug": "goscie-dwojki", "title": "x", "station": "dwojka"}, set()), "goscie_dwojki")
