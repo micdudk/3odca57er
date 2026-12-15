@@ -1,4 +1,4 @@
-# Lista ID programów Radia 357 (jeden per linia)
+# Lista ID programów Radio 357 (jeden per linia)
 # Komentarze zaczynające się od # są ignorowane
 # Puste linie są ignorowane
 # Gruzja
@@ -54,3 +54,139 @@
 
 # Plac na rozdrożu  
 4131
+
+# Life Guru
+1008
+
+# ---- audycje z ramówki Radia 357 (dopisane 2026-12-14) ----
+
+# 3-5-7 Start!
+1009
+
+# Bistro
+1007
+
+# Caffè Matte
+227351
+
+# Co Państwo na to?
+# limit 150
+28
+
+# Cool Kid of Jazz
+4834
+
+# Czas na zbrodnię
+100044133
+
+# Dawniej niż wczoraj
+60838
+
+# Gra podwójna
+411537
+
+# Głośni jak miłość
+45
+
+# Happynoise
+100036879
+
+# I żyli długo i szczęśliwie
+100044150
+
+# Kieruj się na południe
+# limit 150
+27
+
+# Klucz do autostrady
+100068868
+
+# La pausa italiana
+140750
+
+# Lista Piosenek 357
+44
+
+# Mam grać?
+# limit 150
+100028121
+
+# Merde! Znowu Francja
+52
+
+# Muzyka organowa
+1055
+
+# Muzyka prywatna
+100069007
+
+# Na dachu świata
+61454
+
+# Neurotransmisja
+4833
+
+# Nocna grupa wsparcia
+100041053
+
+# Panoptikum
+5509
+
+# Planeta non-fiction
+100078651
+
+# Pod osłoną nieba
+100044132
+
+# Pogranicze dźwięków
+100030343
+
+# Pokolenia 357
+1005
+
+# Popołudniówka 357
+# limit 150
+39
+
+# Popołudniówka w piątek
+245
+
+# Radiowy dom wypoczynkowy "Czarna Helena"
+411527
+
+# Ranek
+# limit 150
+26
+
+# Resoraki
+100068867
+
+# Soul much sense
+100079014
+
+# Stonowanie
+53
+
+# Ultrafiolet
+100060905
+
+# Vibe
+100067658
+
+# Wiszące ogrody
+5510
+
+# Wolna niedziela
+100071605
+
+# Wspieraj system
+177998
+
+# Włącz ten hałas
+4825
+
+# Zakamarki
+46
+
+# Złodziej czasu
+100050158

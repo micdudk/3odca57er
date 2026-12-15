@@ -1,0 +1,176 @@
+"""Tests for generate_polskieradio_feeds.py. No network: the site is faked.
+
+Run: python3 -m unittest tests/test_generate_polskieradio_feeds.py
+"""
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import generate_polskieradio_feeds as g
+
+ITUNES = "{http://www.itunes.com/dtds/podcast-1.0.dtd}"
+
+
+def official(items, title="Goście Dwójki"):
+    """A feed as Polish Radio serves it: newest first."""
+    body = "".join(
+        '<item><title>%s</title><description><![CDATA[Opis <b>%d</b>]]></description>'
+        '<link>https://cdn6.polskieradio.pl/a%d.mp3</link>'
+        '<guid isPermaLink="false">%s</guid><pubDate>%s</pubDate>%s%s</item>' % (
+            "Odcinek %d" % n, n, n, guid if guid is not None else "https://cdn6.polskieradio.pl/a%d.mp3" % n, date,
+            ('<enclosure url="%s" length="1000" type="audio/mpeg" />' % url) if url else "",
+            '<itunes:duration>891</itunes:duration>')
+        for n, date, guid, url in items)
+    return ('<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">'
+            '<channel><title>%s</title><link>https://www.polskieradio.pl/podcasty/goscie-dwojki</link>'
+            '<description><![CDATA[O gościach]]></description><language>pl</language>'
+            '<itunes:author>Polskie Radio</itunes:author><itunes:image href="https://cdn6.polskieradio.pl/okladka.png"/>'
+            '<itunes:category text="Society &amp; Culture"/>%s</channel></rss>' % (title, body)).encode("utf-8")
+
+
+def eps(count, start=1):
+    return [(n, "%s, %02d Dec 2026 07:30:00 GMT" % (("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")[(n - 1) % 7], 28 - n), None,
+             "https://cdn6.polskieradio.pl/a%d.mp3" % n) for n in range(start, start + count)]
+
+
+PODCAST = {"id": "be9281e7-f38a-4ad7-b1cb-4a13cc038342", "title": "Goście Dwójki", "slug": "goscie-dwojki", "station": "dwojka"}
+
+
+class Build(unittest.TestCase):
+    def build(self, data, limit=200):
+        out = g.build_feed(data, PODCAST, limit)
+        return None if out is None else ET.fromstring(out)
+
+    def test_channel_like_the_357_feeds(self):
+        root = self.build(official(eps(3)))
+        channel = root.find("channel")
+        self.assertEqual(channel.findtext("title"), "Goście Dwójki")
+        self.assertEqual(channel.findtext("link"), "https://www.polskieradio.pl/podcasty/goscie-dwojki")
+        self.assertEqual(channel.findtext("language"), "pl")
+        self.assertEqual(channel.find(ITUNES + "image").get("href"), "https://cdn6.polskieradio.pl/okladka.png")
+        self.assertEqual(channel.findtext(ITUNES + "author"), "Polskie Radio")
+        self.assertEqual(channel.findtext("generator"), "polskieradio_podcasts")
+
+    def test_items_have_what_the_player_needs(self):
+        item = self.build(official(eps(2))).find("channel").findall("item")[0]
+        self.assertEqual(item.findtext("title"), "Odcinek 1")
+        self.assertEqual(item.find("enclosure").get("url"), "https://cdn6.polskieradio.pl/a1.mp3")
+        self.assertEqual(item.find("enclosure").get("type"), "audio/mpeg")
+        self.assertEqual(item.findtext("guid"), "https://cdn6.polskieradio.pl/a1.mp3")
+        self.assertEqual(item.findtext(ITUNES + "duration"), "891")
+        self.assertTrue(item.findtext("pubDate").endswith("GMT"))
+        self.assertEqual(item.findtext("description"), "Opis <b>1</b>")
+
+    def test_only_the_newest_episodes_up_to_the_limit(self):
+        items = self.build(official(eps(10)), limit=4).find("channel").findall("item")
+        self.assertEqual([i.findtext("title") for i in items], ["Odcinek 1", "Odcinek 2", "Odcinek 3", "Odcinek 4"])
+
+    def test_oldest_last_even_when_the_site_sends_them_unordered(self):
+        data = official(list(reversed(eps(5))))
+        items = self.build(data, limit=3).find("channel").findall("item")
+        self.assertEqual([i.findtext("title") for i in items], ["Odcinek 1", "Odcinek 2", "Odcinek 3"])
+
+    def test_an_episode_without_audio_is_left_out_and_a_missing_guid_is_the_audio_address(self):
+        data = official([(1, "Tue, 15 Dec 2026 07:30:00 GMT", None, ""), (2, "Mon, 14 Dec 2026 07:30:00 GMT", "", "https://cdn6.polskieradio.pl/a2.mp3")])
+        items = self.build(data).find("channel").findall("item")
+        self.assertEqual([i.findtext("title") for i in items], ["Odcinek 2"])
+        self.assertEqual(items[0].findtext("guid"), "https://cdn6.polskieradio.pl/a2.mp3")
+
+    def test_audio_that_is_not_https_is_left_out(self):
+        data = official([(1, "Tue, 15 Dec 2026 07:30:00 GMT", None, "http://cdn6.polskieradio.pl/a1.mp3")])
+        self.assertIsNone(self.build(data))
+
+    def test_nothing_usable_gives_nothing(self):
+        self.assertIsNone(g.build_feed(b"", PODCAST, 200))                       # a podcast without a feed answers with nothing
+        self.assertIsNone(g.build_feed(b"<html>nie ma</html>", PODCAST, 200))
+        self.assertIsNone(g.build_feed(b"<rss><channel>", PODCAST, 200))          # broken
+        self.assertIsNone(self.build(official([])))                                # no episodes
+
+
+class Names(unittest.TestCase):
+    def test_letters_digits_and_underscores_only(self):
+        self.assertEqual(g.feed_name({"slug": "goscie-dwojki", "title": "x", "station": "dwojka"}, set()), "goscie_dwojki")
+        self.assertEqual(g.feed_name({"slug": "zrodla-1", "title": "x", "station": "dwojka"}, set()), "zrodla_1")
+        self.assertEqual(g.feed_name({"slug": "", "title": "Żółć gęślą", "station": "dwojka"}, set()), "zolc_gesla")
+
+    def test_the_same_name_twice_gets_the_station(self):
+        taken = {"bistro"}
+        self.assertEqual(g.feed_name({"slug": "bistro", "title": "x", "station": "czworka"}, taken), "bistro_czworka")
+
+
+class Update(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.out = Path(tmp.name)
+        self.feeds = {PODCAST["id"]: official(eps(5))}
+        self.log = []
+        g.BACKOFF = 0
+
+    def fetch(self, url, limit=None):
+        pid = url.rsplit("/", 1)[1]
+        if pid not in self.feeds or isinstance(self.feeds[pid], Exception):
+            raise self.feeds.get(pid) or IOError("404")
+        return 200, self.feeds[pid]
+
+    def run_update(self, podcasts=None, limit=200):
+        return g.update(self.out, podcasts or [PODCAST], self.fetch, limit, pause=0, log=self.log.append)
+
+    def test_a_file_per_podcast(self):
+        stats = self.run_update()
+        self.assertEqual((self.out / "goscie_dwojki.xml").exists(), True)
+        self.assertEqual((stats["written"], stats["failed"], stats["nofeed"]), (1, 0, 0))
+        self.assertEqual([p.name for p in self.out.iterdir()], ["goscie_dwojki.xml"])
+
+    def test_a_second_run_with_nothing_new_changes_nothing(self):
+        self.run_update()
+        before = (self.out / "goscie_dwojki.xml").stat().st_mtime_ns
+        stats = self.run_update()
+        self.assertEqual((stats["written"], stats["same"]), (0, 1))
+        self.assertEqual((self.out / "goscie_dwojki.xml").stat().st_mtime_ns, before)
+
+    def test_new_episodes_replace_the_file(self):
+        self.run_update()
+        self.feeds[PODCAST["id"]] = official(eps(6))
+        stats = self.run_update()
+        self.assertEqual(stats["written"], 1)
+        self.assertEqual(len(ET.parse(self.out / "goscie_dwojki.xml").getroot().find("channel").findall("item")), 6)
+
+    def test_a_failure_keeps_the_previous_file(self):
+        self.run_update()
+        old = (self.out / "goscie_dwojki.xml").read_bytes()
+        self.feeds[PODCAST["id"]] = IOError("sieć")
+        stats = self.run_update()
+        self.assertEqual((stats["failed"], stats["written"]), (1, 0))
+        self.assertEqual((self.out / "goscie_dwojki.xml").read_bytes(), old)
+
+    def test_an_empty_answer_is_a_podcast_without_a_feed_and_keeps_the_previous_file(self):
+        self.run_update()
+        old = (self.out / "goscie_dwojki.xml").read_bytes()
+        self.feeds[PODCAST["id"]] = b""
+        stats = self.run_update()
+        self.assertEqual((stats["nofeed"], stats["written"]), (1, 0))
+        self.assertEqual((self.out / "goscie_dwojki.xml").read_bytes(), old)
+
+    def test_a_file_of_another_feed_is_never_overwritten(self):
+        (self.out / "goscie_dwojki.xml").write_text("<rss><channel><title>Radio 357</title></channel></rss>")
+        self.run_update()
+        self.assertIn("Radio 357", (self.out / "goscie_dwojki.xml").read_text())
+        self.assertTrue((self.out / "goscie_dwojki_pr.xml").exists())
+
+    def test_no_half_written_files_are_left(self):
+        self.run_update()
+        self.assertEqual([p.name for p in self.out.iterdir() if p.name.startswith(".") or p.suffix != ".xml"], [])
+
+    def test_the_directory_is_made_when_missing(self):
+        target = self.out / "nowy"
+        g.update(target, [PODCAST], self.fetch, 200, pause=0, log=self.log.append)
+        self.assertTrue((target / "goscie_dwojki.xml").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
