@@ -89,6 +89,17 @@ python3 polskieradio_podcasts.py --stations dwojka  # wybrane stacje
 
 Lista pochodzi z danych w kodzie strony, więc zmiana strony może ją zepsuć (skrypt powie to wprost).
 
+### Feedy RSS w katalogu `/storage/radio/RSS` (jak dla Radia 357)
+
+```bash
+python3 generate_polskieradio_feeds.py --output-dir /storage/radio/RSS
+```
+
+Dla każdego podcastu z oficjalnym feedem zapisuje `<slug>.xml` (małe litery ASCII, cyfry i `_`; nazwa nie
+koliduje z feedami 357: obcego pliku nie nadpisuje) z najnowszymi `--limit` odcinków (domyślnie 200). Błąd
+pobierania albo pusta odpowiedź nigdy nie kasują poprzedniego pliku. Pełny przebieg trwa około minuty; wystarczy
+uruchamiać go raz dziennie (cron). Lista podcastów jest czytana za każdym razem, więc nowe pojawiają się same.
+
 ## 📂 Pliki
 
 ```
@@ -99,7 +110,9 @@ generate_author_feed_by_id.py   # Feed (autor/autorzy)
 list_authors.py                 # Lista autorów
 download_from_feed.py           # Pobieranie z RSS
 config.txt                      # ID programów (po jednym na linię)
+update_all_rss.sh              # Odświeżanie feedów 357 (wołane z crona na serwerze)
 polskieradio_podcasts.py        # Podcasty Polskiego Radia z feedem RSS
+generate_polskieradio_feeds.py  # Feedy RSS Polskiego Radia do /storage/radio/RSS
 ```
 
 ## 💡 Wskazówki
