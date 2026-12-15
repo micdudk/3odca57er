@@ -55,6 +55,15 @@ class Build(unittest.TestCase):
         self.assertEqual(channel.findtext(ITUNES + "author"), "Polskie Radio")
         self.assertEqual(channel.findtext("generator"), "polskieradio_podcasts")
 
+    def test_the_station_is_named_in_the_channel(self):
+        for station, name in (("trojka", "Trójka"), ("dwojka", "Dwójka"), ("czworka", "Czwórka")):
+            root = ET.fromstring(g.build_feed(official(eps(1)), dict(PODCAST, station=station), 200))
+            self.assertEqual(root.find("channel").findtext("category"), name)
+
+    def test_without_a_known_station_no_category(self):
+        root = ET.fromstring(g.build_feed(official(eps(1)), {"id": "x", "title": "T", "slug": "t"}, 200))
+        self.assertIsNone(root.find("channel").find("category"))
+
     def test_items_have_what_the_player_needs(self):
         item = self.build(official(eps(2))).find("channel").findall("item")[0]
         self.assertEqual(item.findtext("title"), "Odcinek 1")
