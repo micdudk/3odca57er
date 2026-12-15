@@ -79,6 +79,9 @@ def build_feed(data, podcast, limit):
     ET.SubElement(chan, "description").text = _text(channel, "description") or title
     ET.SubElement(chan, "language").text = _text(channel, "language") or "pl"
     ET.SubElement(chan, "generator").text = MARKER
+    station = pp.NAMES.get(podcast.get("station") or "")
+    if station:
+        ET.SubElement(chan, "category").text = station       # which station it belongs to: lists are grouped by it
     if image_url:
         picture = ET.SubElement(chan, "image")
         ET.SubElement(picture, "url").text = image_url
