@@ -17,6 +17,7 @@ import argparse
 import concurrent.futures
 import datetime
 import email.utils
+import json
 import os
 import re
 import sys
@@ -33,6 +34,11 @@ ITUNES = "http://www.itunes.com/dtds/podcast-1.0.dtd"
 MARKER = "polskieradio_podcasts"
 LIMIT = 200
 SCRAPED = ("Muzyka", "Folk")      # categories read from the page of a podcast that has no feed
+# Programmes that have recordings on their own page but no podcast. slug is the name of the feed file.
+SHOWS = (
+    {"slug": "w_tonacji_trojki", "title": "W tonacji Trójki", "station": "trojka",
+     "page": "https://www.polskieradio.pl/trojka/audycje/w-tonacji-trojki,684"},
+)
 RETRIES = 2
 BACKOFF = 2.0                      # seconds; doubled with every retry
 ET.register_namespace("itunes", ITUNES)
@@ -50,7 +56,7 @@ def _render(podcast, title, description, language, image_url, author, category, 
     """The XML of a feed like the ones of Radio 357. episodes: dicts with when (a time stamp), title, guid,
     pub (the date as text), description, url, type, length, duration; the newest `limit` are written."""
     episodes = sorted(episodes, key=lambda e: e["when"], reverse=True)[:limit]
-    page = "%s/podcasty/%s" % (pp.BASE, podcast["slug"])
+    page = podcast.get("page") or "%s/podcasty/%s" % (pp.BASE, podcast["slug"])
     out = ET.Element("rss", version="2.0")
     chan = ET.SubElement(out, "channel")
     ET.SubElement(chan, "title").text = title
@@ -140,6 +146,122 @@ def build_scraped_feed(podcast, episodes, limit):
     if not items:
         return None
     return _render(podcast, podcast["title"], podcast.get("description", ""), "pl", podcast.get("image", ""), "", "", items, limit)
+
+
+def _last_sunday(year, month):
+    day = datetime.date(year, month, 31)
+    return day - datetime.timedelta(days=(day.weekday() + 1) % 7)
+
+
+def warsaw(moment):
+    """A time as the site writes it (Warsaw, no zone) with its zone. Done by hand: zoneinfo is not in Python 3.8."""
+    summer = (datetime.datetime.combine(_last_sunday(moment.year, 3), datetime.time(3))
+              <= moment < datetime.datetime.combine(_last_sunday(moment.year, 10), datetime.time(3)))
+    return moment.replace(tzinfo=datetime.timezone(datetime.timedelta(hours=2 if summer else 1)))
+
+
+def parse_show(text):
+    """The latest recordings listed on the page of a programme: title, date and audio address."""
+    listed = []
+    for match in re.finditer(r'"showEpisodes":\s*\[', text):          # the first one may still be empty ("loading")
+        try:
+            listed, _ = json.JSONDecoder().raw_decode(text, match.end() - 1)
+        except ValueError:
+            continue
+        if listed:
+            break
+    found = []
+    for item in listed:
+        if not isinstance(item, dict):
+            continue
+        sounds = item.get("sounds")
+        if not (isinstance(item.get("title"), str) and isinstance(item.get("date"), str) and sounds
+                and isinstance(sounds[0], str) and sounds[0].startswith(("http://", "https://"))):
+            continue
+        try:
+            moment = warsaw(datetime.datetime.fromisoformat(item["date"]))
+        except ValueError:
+            continue
+        found.append({"title": item["title"].strip(), "when": moment.timestamp(),
+                      "url": sounds[0].replace("http://", "https://", 1)})
+    return found
+
+
+def _old_items(path):
+    """Recordings already in our file: the page lists only the latest ones, older ones are kept from before."""
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError):
+        return []
+    items = []
+    for entry in root.iterfind("channel/item"):
+        enclosure = entry.find("enclosure")
+        pub = _text(entry, "pubDate")
+        if enclosure is None or not pub:
+            continue
+        items.append({"when": email.utils.parsedate_to_datetime(pub).timestamp(), "title": _text(entry, "title"),
+                      "guid": _text(entry, "guid"), "pub": pub, "description": _text(entry, "description"),
+                      "url": enclosure.get("url"), "type": enclosure.get("type"),
+                      "length": enclosure.get("length"), "duration": _text(entry, _tag("duration"))})
+    return items
+
+
+def _show_image(text):
+    match = re.search(r'<meta property="og:image" content="([^"]+)"', text)
+    return match.group(1) if match else ""
+
+
+def update_shows(out_dir, shows, fetch=pp.get, limit=LIMIT, log=lambda text: None, retries=RETRIES, size=pp.audio_size):
+    """One feed file per programme, from its page. New recordings are added to those already in the file.
+    Returns counts like update(): written, same, failed."""
+    out_dir = Path(out_dir)
+    stats = dict(written=0, same=0, failed=0)
+    for show in shows:
+        path = out_dir / (show["slug"] + ".xml")
+        if path.exists() and not _ours(path):
+            log("BŁĄD %s: plik %s jest cudzy" % (show["title"], path.name))
+            stats["failed"] += 1
+            continue
+        try:
+            body = _download(fetch, show["page"], retries, log)
+            html = body.decode("utf-8", "replace")
+            listed = parse_show(pp.decode_payload(html))
+        except Exception as error:
+            log("BŁĄD %s: %s" % (show["title"], error))
+            stats["failed"] += 1
+            continue
+        if not listed:
+            log("BŁĄD %s: strona bez nagrań, mogła się zmienić" % show["title"])
+            stats["failed"] += 1
+            continue
+        items = _old_items(path)
+        known = {item["guid"] for item in items}
+        for episode in listed:
+            if episode["url"] in known:
+                continue
+            length = size(episode["url"])
+            if length is None:                              # not on the server (yet or any more)
+                continue
+            moment = datetime.datetime.fromtimestamp(episode["when"], datetime.timezone.utc)
+            items.append({"when": episode["when"], "title": episode["title"], "guid": episode["url"],
+                          "pub": email.utils.format_datetime(moment, usegmt=True), "description": episode["title"],
+                          "url": episode["url"], "type": "audio/mpeg", "length": str(length) if length else None, "duration": ""})
+        if not items:
+            log("BŁĄD %s: żadnego nagrania z działającym audio" % show["title"])
+            stats["failed"] += 1
+            continue
+        data = _render(show, show["title"], "Nagrania audycji %s, ze strony Polskiego Radia." % show["title"], "pl",
+                       _show_image(html), "Polskie Radio", "Music", items, limit)
+        if path.exists() and path.read_bytes() == data:
+            stats["same"] += 1
+            continue
+        part = out_dir / ("." + show["slug"] + ".xml.new")
+        part.write_bytes(data)
+        os.chmod(part, 0o644)
+        os.replace(part, path)
+        stats["written"] += 1
+        log("zapisano %s (z nagrań audycji)" % path.name)
+    return stats
 
 
 def _ascii(text):
@@ -280,6 +402,8 @@ def main():
     quiet = lambda text: say(text) if text.startswith("BŁĄD") else None
     scrape = tuple(c.strip() for c in args.scrape_categories.split(",") if c.strip())
     stats = update(args.output_dir, rows, limit=args.limit, pause=args.pause, log=say if args.verbose else quiet, scrape=scrape)
+    shows = update_shows(args.output_dir, SHOWS, limit=args.limit, log=say if args.verbose else quiet)
+    say("audycji ze strony %d: zapisano %d, bez zmian %d, błędy %d" % (len(SHOWS), shows["written"], shows["same"], shows["failed"]))
     say("podcastów %d: zapisano %d (ze strony %d), bez zmian %d, bez feedu %d, błędy %d" % (
         len(rows), stats["written"] + stats["scraped"], stats["scraped"], stats["same"], stats["nofeed"], stats["failed"]))
 

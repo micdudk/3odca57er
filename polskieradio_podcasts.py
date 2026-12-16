@@ -118,6 +118,18 @@ def audio_exists(url):
         return True
 
 
+def audio_size(url):
+    """Size of the audio in bytes (0 if the server does not say), or None if it is not there."""
+    request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "Mozilla/5.0 (podcasty-pr)"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return int(response.headers.get("Content-Length") or 0)
+    except urllib.error.HTTPError as error:
+        return None if error.code in (403, 404, 410) else 0
+    except Exception:
+        return 0
+
+
 def audio_url(audio_id):
     return "%s/cms/dev/audio/all/%s/audio.mp3" % (CDN, audio_id)
 

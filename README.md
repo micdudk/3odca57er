@@ -106,6 +106,10 @@ koliduje z feedami 357: obcego pliku nie nadpisuje) z najnowszymi `--limit` odci
 pobierania albo pusta odpowiedź nigdy nie kasują poprzedniego pliku. Pełny przebieg trwa około minuty; wystarczy
 uruchamiać go raz dziennie (cron). Lista podcastów jest czytana za każdym razem, więc nowe pojawiają się same.
 
+Audycje, które mają nagrania tylko na własnej stronie, a nie podcast (np. „W tonacji Trójki”), są na liście `SHOWS`
+w `generate_polskieradio_feeds.py`. Ze strony audycji czytamy najnowsze nagrania (ok. 10) i dopisujemy je do istniejącego
+pliku, więc feed z czasem rośnie (do `--limit`). Nowa audycja to jeden wpis: `slug` (nazwa pliku), `title`, `station`, `page`.
+
 ## 📂 Pliki
 
 ```
