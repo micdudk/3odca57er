@@ -308,5 +308,94 @@ class Update(unittest.TestCase):
         self.assertTrue((target / "goscie_dwojki.xml").exists())
 
 
+import datetime
+import json
+
+SHOW = {"slug": "w_tonacji_trojki", "title": "W tonacji Trójki", "station": "trojka",
+        "page": "https://www.polskieradio.pl/trojka/audycje/w-tonacji-trojki,684"}
+
+
+def show_page(listed, loading=True):
+    """The page of a programme: the list of recordings is in its data, first once empty while loading."""
+    payload = ""
+    if loading:
+        payload += '"showEpisodes":[],"variant":"radioShow",'
+    payload += '"showEpisodes":%s,"variant":"radioShow"' % json.dumps(
+        [{"articleId": n, "title": t, "station": "Trójka", "date": d, "sounds": [u]} for n, (t, d, u) in enumerate(listed)])
+    chunk = "1:[" + payload + "]"
+    return ('<html><head><meta property="og:image" content="https://static.prsa.pl/images/a.file?format=700"/></head>'
+            '<script>self.__next_f.push([1,%s])</script></html>' % json.dumps(chunk)).encode("utf-8")
+
+
+def rec(day, hour=15, minute=9):
+    return ("W tonacji Trójki %d grudnia" % day, "2026-12-%02dT%02d:%02d:00" % (day, hour, minute),
+            "http://static.prsa.pl/%08d-0000-0000-0000-000000000000.mp3" % day)
+
+
+class Shows(unittest.TestCase):
+    def setUp(self):
+        self.out = Path(tempfile.mkdtemp())
+        self.pages = {SHOW["page"]: show_page([rec(15), rec(14)])}
+        self.gone = set()
+        self.log = []
+
+    def run_shows(self):
+        return g.update_shows(self.out, [SHOW], lambda url: (200, self.pages[url]), 200, log=self.log.append,
+                              size=lambda url: None if url in self.gone else 1234)
+
+    def items(self):
+        root = ET.parse(self.out / "w_tonacji_trojki.xml").getroot()
+        return [i.findtext("title") for i in root.iterfind("channel/item")]
+
+    def test_the_listed_recordings_become_a_feed_newest_first(self):
+        self.assertEqual(self.run_shows()["written"], 1)
+        self.assertEqual(self.items(), ["W tonacji Trójki 15 grudnia", "W tonacji Trójki 14 grudnia"])
+
+    def test_audio_is_served_over_https_with_its_size_and_the_picture_of_the_page(self):
+        self.run_shows()
+        root = ET.parse(self.out / "w_tonacji_trojki.xml").getroot()
+        enclosure = root.find("channel/item/enclosure")
+        self.assertTrue(enclosure.get("url").startswith("https://static.prsa.pl/"))
+        self.assertEqual(enclosure.get("length"), "1234")
+        self.assertEqual(root.find("channel/" + ITUNES + "image").get("href"), "https://static.prsa.pl/images/a.file?format=700")
+
+    def test_a_second_run_changes_nothing(self):
+        self.run_shows()
+        self.assertEqual(self.run_shows()["same"], 1)
+
+    def test_recordings_that_fell_off_the_page_stay_in_the_feed(self):
+        self.run_shows()
+        self.pages[SHOW["page"]] = show_page([rec(16), rec(15)])
+        self.run_shows()
+        self.assertEqual(len(self.items()), 3)
+        self.assertEqual(self.items()[0], "W tonacji Trójki 16 grudnia")
+
+    def test_a_recording_without_audio_is_left_out(self):
+        self.gone.add(rec(15)[2].replace("http://", "https://"))
+        self.run_shows()
+        self.assertEqual(self.items(), ["W tonacji Trójki 14 grudnia"])
+
+    def test_a_page_without_recordings_keeps_the_previous_file(self):
+        self.run_shows()
+        old = (self.out / "w_tonacji_trojki.xml").read_bytes()
+        self.pages[SHOW["page"]] = show_page([], loading=True)
+        self.assertEqual(self.run_shows()["failed"], 1)
+        self.assertEqual((self.out / "w_tonacji_trojki.xml").read_bytes(), old)
+
+    def test_a_file_of_another_feed_is_not_overwritten(self):
+        (self.out / "w_tonacji_trojki.xml").write_text("<rss><channel><title>cudzy</title></channel></rss>")
+        self.assertEqual(self.run_shows()["failed"], 1)
+        self.assertIn("cudzy", (self.out / "w_tonacji_trojki.xml").read_text())
+
+    def test_times_are_Warsaw_time_in_winter_and_in_summer(self):
+        winter = g.warsaw(datetime.datetime(2026, 12, 15, 15, 9)).astimezone(datetime.timezone.utc)
+        summer = g.warsaw(datetime.datetime(2026, 7, 15, 15, 9)).astimezone(datetime.timezone.utc)
+        self.assertEqual((winter.hour, summer.hour), (14, 13))
+        self.assertEqual(g.warsaw(datetime.datetime(2026, 3, 29, 1, 59)).utcoffset(), datetime.timedelta(hours=1))
+        self.assertEqual(g.warsaw(datetime.datetime(2026, 3, 29, 3, 0)).utcoffset(), datetime.timedelta(hours=2))
+        self.assertEqual(g.warsaw(datetime.datetime(2026, 10, 25, 2, 59)).utcoffset(), datetime.timedelta(hours=2))
+        self.assertEqual(g.warsaw(datetime.datetime(2026, 10, 25, 3, 0)).utcoffset(), datetime.timedelta(hours=1))
+
+
 if __name__ == "__main__":
     unittest.main()
